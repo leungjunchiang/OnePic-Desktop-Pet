@@ -1,4 +1,4 @@
-"""前台窗口、Windows 贴靠和 DWM 隐藏、macOS 分屏与跨显示器全屏回归。"""
+"""前台窗口、Windows 贴靠、macOS 刘海屏全屏与分屏回归。"""
 from __future__ import annotations
 
 import ctypes
@@ -10,12 +10,18 @@ import pytest
 from onepic_desktop_pet import activity
 
 
-def _mock_macos_window_list(monkeypatch, windows, *, external_above=False):
+def _mock_macos_window_list(monkeypatch, windows, *, external_above=False, notched=False):
     def rect(x, y, w, h):
         return SimpleNamespace(origin=SimpleNamespace(x=x, y=y), size=SimpleNamespace(width=w, height=h))
 
     primary = SimpleNamespace(frame=lambda: rect(0, 0, 1200, 800),
                               visibleFrame=lambda: rect(0, 30, 1200, 740))
+    if notched:
+        primary = SimpleNamespace(
+            frame=lambda: rect(0, 0, 1470, 956),
+            visibleFrame=lambda: rect(0, 70, 1470, 853),
+            safeAreaInsets=lambda: SimpleNamespace(left=0, top=32, right=0, bottom=0),
+        )
     screens = [primary]
     if external_above:
         screens.append(SimpleNamespace(frame=lambda: rect(0, 800, 1200, 800),
@@ -55,6 +61,22 @@ def test_macos_fullscreen_on_above_display_targets_only_that_display(monkeypatch
     _mock_macos_window_list(monkeypatch, [(0, 1, (0, -800, 1200, 800))], external_above=True)
     assert activity._macos_window_display_mode((0, -800, 1200, 0)) == activity.DISPLAY_MODE_FULLSCREEN
     assert activity._macos_window_display_mode((0, 0, 1200, 800)) == activity.DISPLAY_MODE_NORMAL
+
+
+@pytest.mark.parametrize("content, expected", [
+    ((0, 33, 1470, 923), activity.DISPLAY_MODE_FULLSCREEN),
+    ((0, 33, 1470, 853), activity.DISPLAY_MODE_MAXIMIZED),
+    ((0, 33, 1040, 923), activity.DISPLAY_MODE_NORMAL),
+])
+def test_macos_chrome_fullscreen_toolbar_is_not_the_content(monkeypatch, content, expected):
+    _mock_macos_window_list(monkeypatch, [
+        (0, 1, (0, -73, 1470, 41)),
+        (0, 1, (0, -79, 1470, 47)),
+        (0, 1, (0, 33, 1470, 115)),
+        (0, 1, content),
+        (0, 1, (0, 33, 1470, 923)),  # A wide surface behind a Split View pane.
+    ], notched=True)
+    assert activity._macos_window_display_mode((0, 0, 1470, 956)) == expected
 
 
 def test_macos_finder_desktop_is_not_treated_as_fullscreen(monkeypatch) -> None:

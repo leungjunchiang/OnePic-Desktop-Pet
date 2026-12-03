@@ -1,4 +1,4 @@
-"""全屏视频、F11、PPT、DPI、通知生命周期与置顶保护的回归测试。"""
+"""全屏视频、分屏显隐、F11、PPT、DPI 与置顶保护的回归测试。"""
 from __future__ import annotations
 
 import ctypes
@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtWidgets import QLabel
 
 from onepic_desktop_pet import activity
-from test_activity import _fake_windows_user32
+from test_activity import _fake_windows_user32, _mock_macos_window_list
 from test_window import _create_window
 
 
@@ -94,6 +94,30 @@ def test_poll_debounces_both_transitions_and_preserves_position(pet, monkeypatch
     window._poll_fullscreen_visibility()
     window._finish_fullscreen_restore()
     assert window.isVisible() and window.pos() == anchor
+
+
+def test_notched_mac_fullscreen_and_split_toggle_pet_and_clock_together(pet, monkeypatch):
+    _, window = pet
+    chrome_toolbar = (0, 1, (0, 33, 1470, 115))
+    fullscreen = (0, 1, (0, 33, 1470, 923))
+    split_pane = (0, 1, (0, 33, 830, 923))
+    windows = [chrome_toolbar, split_pane, fullscreen]
+    _mock_macos_window_list(monkeypatch, windows, notched=True)
+    monkeypatch.setattr(window, "_foreground_display_mode",
+                        lambda: activity._macos_window_display_mode((0, 0, 1470, 956)))
+
+    def assert_pair(visible):
+        window._poll_fullscreen_visibility()
+        window._poll_fullscreen_visibility()
+        assert window.isVisible() is visible
+        assert window.work_duration_bubble.isVisible() is visible
+
+    assert_pair(True)
+    windows[:] = [chrome_toolbar, fullscreen]
+    assert_pair(False)
+    windows[:] = [chrome_toolbar, split_pane, fullscreen]
+    assert_pair(True)
+    window._finish_fullscreen_restore()
 
 
 def test_hidden_walking_pet_keeps_its_restore_position(pet, monkeypatch):

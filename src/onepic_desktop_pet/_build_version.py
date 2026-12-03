@@ -1,2 +1,2 @@
-"""公开版本：修复 Windows 与 macOS 桌宠和今日工作时长的显示。"""
-BUILD_VERSION = "0.23.370"
+"""公开版本：区分 macOS 视频全屏和分屏下的桌宠显示。"""
+BUILD_VERSION = "0.23.371"

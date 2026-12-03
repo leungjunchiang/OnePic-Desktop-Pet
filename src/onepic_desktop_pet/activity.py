@@ -2,7 +2,7 @@
 
 本模块只读取前台进程名称、原生窗口几何和显示器元数据并立即转成粗粒度类别，不记录窗口标题、不保存历史，也不联网。
 Windows 使用系统 API，macOS 在可用时使用 Cocoa；平台能力缺失时安全返回 ``other``。
-macOS 只用前台应用最靠前的普通可见窗口判断全屏，分屏时忽略背景和辅助图层。
+macOS 用前台内容窗口判断分屏与全屏，跳过全屏工具栏并识别刘海下方的视频区域。
 Windows 排除已贴靠、被 DWM 隐藏及带常规边框的最大化窗口所造成的全屏误判。
 """
 
@@ -497,8 +497,8 @@ def _macos_rect_values(rect) -> tuple[int, int, int, int]:
     return x, y, x + width, y + height
 
 
-def _macos_screen_rectangles(screens) -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
-    """Return AppKit frame/visibleFrame in Quartz's top-left coordinates."""
+def _macos_screen_rectangles(screens):
+    """返回 Quartz 坐标下的完整屏幕、桌面可用区和全屏安全区。"""
 
     frames = [_macos_rect_values(screen.frame()) for screen in screens]
     # Quartz's origin is the top of the primary display, even if a secondary
@@ -515,7 +515,17 @@ def _macos_screen_rectangles(screens) -> list[tuple[tuple[int, int, int, int], t
             visible[2],
             primary_top - visible[1],
         )
-        result.append((frame_q, visible_q))
+        safe_q = frame_q
+        get_insets = getattr(screen, "safeAreaInsets", None)
+        if callable(get_insets):
+            insets = get_insets()
+            safe_q = (
+                frame_q[0] + round(insets.left),
+                frame_q[1] + round(insets.top),
+                frame_q[2] - round(insets.right),
+                frame_q[3] - round(insets.bottom),
+            )
+        result.append((frame_q, visible_q, safe_q))
     return result
 
 
@@ -541,7 +551,7 @@ def _macos_window_display_mode(
         if screen_bounds is not None:
             requested_indices = [
                 index
-                for index, (frame, visible) in enumerate(screen_rectangles)
+                for index, (frame, visible, _safe) in enumerate(screen_rectangles)
                 if _rect_close(screen_bounds, frame) or _rect_close(screen_bounds, visible)
             ]
             if not requested_indices:
@@ -551,7 +561,7 @@ def _macos_window_display_mode(
                 )
                 requested_indices = [
                     index
-                    for index, (frame, visible) in enumerate(screen_rectangles)
+                    for index, (frame, visible, _safe) in enumerate(screen_rectangles)
                     if requested_size
                     in {
                         (frame[2] - frame[0], frame[3] - frame[1]),
@@ -568,8 +578,9 @@ def _macos_window_display_mode(
             Quartz.kCGWindowListOptionOnScreenOnly,
             Quartz.kCGNullWindowID,
         ) or []
-        # Quartz gives us front-to-back ordering. A fullscreen-sized layer
-        # behind the active tiled window is not evidence of a takeover.
+        # Chrome can put its native fullscreen toolbar before the video in
+        # this list, even at layer zero. Only the first content window counts:
+        # a later fullscreen-sized surface behind a split pane is ignored.
         for native_window in info:
             if (
                 int(native_window.get(Quartz.kCGWindowOwnerPID, -1)) != pid
@@ -590,24 +601,30 @@ def _macos_window_display_mode(
                 round(float(bounds.get("X", 0)) + width),
                 round(float(bounds.get("Y", 0)) + height),
             )
-            candidate_indices = requested_indices
-            if screen_bounds is None:
-                center = (
-                    (window_bounds[0] + window_bounds[2]) / 2,
-                    (window_bounds[1] + window_bounds[3]) / 2,
-                )
-                candidate_indices = [
-                    index
-                    for index, (frame, _visible) in enumerate(screen_rectangles)
-                    if frame[0] <= center[0] <= frame[2]
-                    and frame[1] <= center[1] <= frame[3]
-                ]
-            for index in candidate_indices:
-                frame, visible = screen_rectangles[index]
-                if _rect_close(window_bounds, frame):
-                    return DISPLAY_MODE_FULLSCREEN
-                if _rect_close(window_bounds, visible):
-                    return DISPLAY_MODE_MAXIMIZED
+            center_x = (window_bounds[0] + window_bounds[2]) / 2
+            center_y = (window_bounds[1] + window_bounds[3]) / 2
+            screen_index = next((
+                index
+                for index, (frame, _visible, _safe) in enumerate(screen_rectangles)
+                if frame[0] <= center_x < frame[2] and frame[1] <= center_y < frame[3]
+            ), None)
+            if screen_index is None:
+                continue
+            frame, visible, safe = screen_rectangles[screen_index]
+            if (
+                height <= (frame[3] - frame[1]) / 5
+                and width >= (frame[2] - frame[0]) * 0.9
+                and any(abs(window_bounds[1] - edge) <= 4 for edge in (frame[1], visible[1], safe[1]))
+            ):
+                continue
+            if screen_index not in requested_indices:
+                return DISPLAY_MODE_NORMAL
+            if _rect_close(window_bounds, frame):
+                return DISPLAY_MODE_FULLSCREEN
+            if _rect_close(window_bounds, visible):
+                return DISPLAY_MODE_MAXIMIZED
+            if _rect_close(window_bounds, safe):
+                return DISPLAY_MODE_FULLSCREEN
             return DISPLAY_MODE_NORMAL
         return DISPLAY_MODE_NORMAL
     except Exception:
