@@ -171,7 +171,7 @@ def apply_macos_window_policy(
     qt_stays_on_top: bool,
     force_topmost: bool = False,
 ) -> dict[str, Any]:
-    """用 PyObjC 设置浮动层级，并明确拒绝加入全屏 Space。"""
+    """用 PyObjC 设置浮动层级，并支持跨桌面 Space 与 macOS 分屏视图显示。"""
 
     try:
         # macOS CI 使用 Qt offscreen/minimal 后端；此时 winId() 不是可供
@@ -188,10 +188,10 @@ def apply_macos_window_policy(
 
         import ctypes
         import objc
+        import AppKit
         from AppKit import (
             NSFloatingWindowLevel,
             NSNormalWindowLevel,
-            NSWindowCollectionBehaviorFullScreenNone,
             NSWindowStyleMaskNonactivatingPanel,
         )
 
@@ -212,7 +212,15 @@ def apply_macos_window_policy(
 
         desired_level = int(NSFloatingWindowLevel if topmost else NSNormalWindowLevel)
         current_level = int(window.level())
-        desired_behavior = int(NSWindowCollectionBehaviorFullScreenNone)
+        # Join all Spaces and allow auxiliary display in Split View spaces;
+        # true fullscreen media/presentations/games are hidden by PetWindow.
+        can_join_all_spaces = int(
+            getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
+        )
+        fullscreen_auxiliary = int(
+            getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
+        )
+        desired_behavior = can_join_all_spaces | fullscreen_auxiliary
         current_behavior = int(window.collectionBehavior())
         style_mask = int(window.styleMask())
         nonactivating_mask = int(NSWindowStyleMaskNonactivatingPanel)
@@ -224,8 +232,6 @@ def apply_macos_window_policy(
         if changed_level:
             window.setLevel_(desired_level)
         if changed_behavior:
-            # Do not opt into full-screen auxiliary or all-spaces behavior:
-            # full-screen media/presentations remain owned by the system.
             window.setCollectionBehavior_(desired_behavior)
         if changed_style:
             window.setStyleMask_(desired_style_mask)

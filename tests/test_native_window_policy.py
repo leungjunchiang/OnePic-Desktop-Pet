@@ -78,7 +78,8 @@ def test_macos_policy_uses_safe_pyobjc_window_bridge(monkeypatch) -> None:
     fake_appkit = SimpleNamespace(
         NSFloatingWindowLevel=3,
         NSNormalWindowLevel=0,
-        NSWindowCollectionBehaviorFullScreenNone=128,
+        NSWindowCollectionBehaviorCanJoinAllSpaces=1,
+        NSWindowCollectionBehaviorFullScreenAuxiliary=256,
         NSWindowStyleMaskNonactivatingPanel=128,
     )
     monkeypatch.setattr(native_window_policy.sys, "platform", "darwin")
@@ -98,7 +99,7 @@ def test_macos_policy_uses_safe_pyobjc_window_bridge(monkeypatch) -> None:
     assert result["action"] == "restore_topmost"
     assert result["native_level"] == 3
     assert result["native_topmost"] is True
-    assert native._behavior == 128
+    assert native._behavior == (1 | 256)
     assert native.hides_on_deactivate is False
     assert native.becomes_key_only is True
 
@@ -107,7 +108,7 @@ def test_macos_watchdog_reasserts_floating_order_without_focus(monkeypatch) -> N
     class FakeWindow:
         def __init__(self) -> None:
             self._level = 3
-            self._behavior = 128
+            self._behavior = 1 | 256
             self._style = 128
             self.order_front_regardless_calls = 0
 
@@ -152,7 +153,8 @@ def test_macos_watchdog_reasserts_floating_order_without_focus(monkeypatch) -> N
         SimpleNamespace(
             NSFloatingWindowLevel=3,
             NSNormalWindowLevel=0,
-            NSWindowCollectionBehaviorFullScreenNone=128,
+            NSWindowCollectionBehaviorCanJoinAllSpaces=1,
+            NSWindowCollectionBehaviorFullScreenAuxiliary=256,
             NSWindowStyleMaskNonactivatingPanel=128,
         ),
     )

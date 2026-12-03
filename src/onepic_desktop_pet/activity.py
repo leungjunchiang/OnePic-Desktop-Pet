@@ -553,6 +553,13 @@ def _macos_window_display_mode(
         for native_window in info:
             if int(native_window.get(Quartz.kCGWindowOwnerPID, -1)) != pid:
                 continue
+            layer_key = getattr(Quartz, "kCGWindowLayer", "kCGWindowLayer")
+            if int(native_window.get(layer_key, 0) or 0) != 0:
+                continue
+            alpha_key = getattr(Quartz, "kCGWindowAlpha", "kCGWindowAlpha")
+            alpha = native_window.get(alpha_key, 1.0)
+            if alpha is not None and float(alpha) <= 0.0:
+                continue
             bounds = native_window.get(Quartz.kCGWindowBounds) or {}
             window_bounds = (
                 round(float(bounds.get("X", 0))),

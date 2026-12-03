@@ -362,3 +362,57 @@ def test_presentation_fullscreen_yields_only_for_known_slideshow(monkeypatch) ->
 
     monkeypatch.setattr(activity, "active_application_name", lambda: "Microsoft Word")
     assert activity.active_fullscreen_presentation() is False
+
+
+def test_macos_ignores_non_normal_layer_and_transparent_windows(monkeypatch) -> None:
+    """macOS 分屏时非正常层或透明全屏辅助窗口不应误判为全屏独占。"""
+
+    monkeypatch.setattr(activity.sys, "platform", "darwin")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+
+    class FakeRect:
+        def __init__(self, x, y, w, h):
+            self.origin = SimpleNamespace(x=x, y=y)
+            self.size = SimpleNamespace(width=w, height=h)
+
+    fake_screen = SimpleNamespace(
+        frame=lambda: FakeRect(0, 0, 1440, 900),
+        visibleFrame=lambda: FakeRect(0, 0, 1440, 875),
+    )
+    fake_app = SimpleNamespace(localizedName=lambda: "Safari", processIdentifier=lambda: 42)
+    fake_appkit = SimpleNamespace(
+        NSScreen=SimpleNamespace(screens=lambda: [fake_screen]),
+        NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(frontmostApplication=lambda: fake_app)),
+    )
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGWindowOwnerPID="kCGWindowOwnerPID",
+        kCGWindowBounds="kCGWindowBounds",
+        kCGWindowLayer="kCGWindowLayer",
+        kCGWindowAlpha="kCGWindowAlpha",
+        CGWindowListCopyWindowInfo=lambda *_args: [
+            {
+                "kCGWindowOwnerPID": 42,
+                "kCGWindowLayer": 25,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1440, "Height": 900},
+            },
+            {
+                "kCGWindowOwnerPID": 42,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 0.0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1440, "Height": 900},
+            },
+            {
+                "kCGWindowOwnerPID": 42,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowBounds": {"X": 0, "Y": 25, "Width": 720, "Height": 875},
+            },
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", fake_appkit)
+    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
+
+    assert activity.active_window_display_mode((0, 0, 1440, 900)) == activity.DISPLAY_MODE_NORMAL

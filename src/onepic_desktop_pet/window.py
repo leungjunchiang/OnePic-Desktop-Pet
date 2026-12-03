@@ -3017,10 +3017,16 @@ class PetWindow(QWidget):
 
     @_guard_qt_callback
     def _on_screen_topology_changed(self, _screen: QScreen | None = None) -> None:
-        """外接屏增删后重新校验 native 层级，不主动移动或激活窗口。"""
+        """外接屏增删后重新校验 native 层级；若窗口已落到屏幕外则拉回可见区。"""
 
         if not self.isVisible():
             return
+        center = self.frameGeometry().center()
+        if QApplication.screenAt(center) is None:
+            clamped = self._constrained_position(self.pos())
+            if clamped != self.pos():
+                self.move(clamped)
+                self._position_accessories()
         self.ensure_pet_window_policy(event="ScreenTopologyChange")
         self._sync_fullscreen_visibility()
         QTimer.singleShot(
