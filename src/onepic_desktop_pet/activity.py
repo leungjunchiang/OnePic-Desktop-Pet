@@ -211,7 +211,7 @@ def _windows_foreground_is_normal_window(
     user32,
     hwnd,
     *,
-    is_zoomed: bool,
+    at_maximized_bounds: bool,
     allow_media_fullscreen: bool = False,
     allow_game_fullscreen: bool = False,
     allow_presentation_fullscreen: bool = False,
@@ -237,7 +237,7 @@ def _windows_foreground_is_normal_window(
         has_frame = bool(style & (0x00C00000 | 0x00040000))
         # An auto-hidden taskbar can leave a maximized browser or editor
         # with the monitor's full bounds while it still has a normal frame.
-        if has_frame and is_zoomed and not allow_game_fullscreen:
+        if has_frame and at_maximized_bounds and not allow_game_fullscreen:
             return True
         return has_frame and not (
             allow_media_fullscreen or allow_game_fullscreen or allow_presentation_fullscreen
@@ -464,7 +464,7 @@ def _windows_foreground_display_mode(
     normal_window = _windows_foreground_is_normal_window(
         user32,
         hwnd,
-        is_zoomed=is_zoomed,
+        at_maximized_bounds=is_zoomed and _rect_close(_window_bounds, _work_bounds),
         allow_media_fullscreen=allow_media_fullscreen,
         allow_game_fullscreen=allow_game_fullscreen,
         allow_presentation_fullscreen=allow_presentation_fullscreen,
