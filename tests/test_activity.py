@@ -1,10 +1,60 @@
-"""前台窗口、原生全屏几何与跨显示器检测回归测试。"""
+"""前台窗口、Windows 贴靠和 DWM 隐藏、macOS 分屏与跨显示器全屏回归。"""
 from __future__ import annotations
 
+import ctypes
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from onepic_desktop_pet import activity
+
+
+def _mock_macos_window_list(monkeypatch, windows, *, external_above=False):
+    def rect(x, y, w, h):
+        return SimpleNamespace(origin=SimpleNamespace(x=x, y=y), size=SimpleNamespace(width=w, height=h))
+
+    primary = SimpleNamespace(frame=lambda: rect(0, 0, 1200, 800),
+                              visibleFrame=lambda: rect(0, 30, 1200, 740))
+    screens = [primary]
+    if external_above:
+        screens.append(SimpleNamespace(frame=lambda: rect(0, 800, 1200, 800),
+                                       visibleFrame=lambda: rect(0, 830, 1200, 740)))
+    app = SimpleNamespace(localizedName=lambda: "Safari", processIdentifier=lambda: 42)
+    workspace = SimpleNamespace(frontmostApplication=lambda: app)
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(
+        NSScreen=SimpleNamespace(screens=lambda: screens),
+        NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
+    ))
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(
+        CGWindowListCopyWindowInfo=lambda *_: [
+            dict(pid=42, layer=layer, alpha=alpha,
+                 bounds=dict(X=x, Y=y, Width=width, Height=height))
+            for layer, alpha, (x, y, width, height) in windows
+        ],
+        kCGWindowListOptionOnScreenOnly=1, kCGNullWindowID=0,
+        kCGWindowOwnerPID="pid", kCGWindowLayer="layer", kCGWindowAlpha="alpha", kCGWindowBounds="bounds",
+    ))
+
+
+@pytest.mark.parametrize("front_bounds, expected", [
+    ((0, 0, 960, 800), activity.DISPLAY_MODE_NORMAL),  # Uneven Split View.
+    ((0, 30, 600, 740), activity.DISPLAY_MODE_NORMAL),  # Desktop tiling.
+    ((0, 30, 1200, 740), activity.DISPLAY_MODE_MAXIMIZED),
+    ((0, 0, 1200, 800), activity.DISPLAY_MODE_FULLSCREEN),
+])
+def test_macos_classifies_front_content_not_fullscreen_size_background(monkeypatch, front_bounds, expected):
+    full = (0, 0, 1200, 800)
+    _mock_macos_window_list(monkeypatch, [
+        (5, 1, full), (0, 0, full), (0, 1, front_bounds), (0, 1, full),
+    ])
+    assert activity._macos_window_display_mode((0, 0, 1200, 800)) == expected
+
+
+def test_macos_fullscreen_on_above_display_targets_only_that_display(monkeypatch):
+    _mock_macos_window_list(monkeypatch, [(0, 1, (0, -800, 1200, 800))], external_above=True)
+    assert activity._macos_window_display_mode((0, -800, 1200, 0)) == activity.DISPLAY_MODE_FULLSCREEN
+    assert activity._macos_window_display_mode((0, 0, 1200, 800)) == activity.DISPLAY_MODE_NORMAL
 
 
 def test_macos_finder_desktop_is_not_treated_as_fullscreen(monkeypatch) -> None:
@@ -46,6 +96,7 @@ def _fake_windows_user32(
     zoomed: bool = False,
     visible: bool = True,
     iconic: bool = False,
+    arranged: bool = False,
     style: int = 0,
     window_bounds: tuple[int, int, int, int] = (0, 0, 1920, 1080),
     monitor_bounds: tuple[int, int, int, int] = (0, 0, 1920, 1080),
@@ -76,6 +127,10 @@ def _fake_windows_user32(
         @staticmethod
         def IsIconic(_hwnd):
             return int(iconic)
+
+        @staticmethod
+        def IsWindowArranged(_hwnd):
+            return int(arranged)
 
         @staticmethod
         def GetWindowLongW(_hwnd, _index):
@@ -174,7 +229,8 @@ def test_windows_browser_video_fullscreen_is_treated_as_fullscreen(monkeypatch) 
     assert activity.active_fullscreen_video() is True
 
 
-def test_windows_maximised_browser_is_not_treated_as_video_fullscreen(monkeypatch) -> None:
+@pytest.mark.parametrize("work_bottom", [1040, 1078, 1080])
+def test_windows_maximised_browser_is_not_treated_as_video_fullscreen(monkeypatch, work_bottom) -> None:
     """A normal maximised browser window must remain visible like Word/ChatGPT."""
 
     monkeypatch.setattr(activity.os, "name", "nt")
@@ -188,8 +244,8 @@ def test_windows_maximised_browser_is_not_treated_as_video_fullscreen(monkeypatc
             user32=_fake_windows_user32(
                 zoomed=True,
                 style=0x00C00000 | 0x00040000,
-                window_bounds=(0, 0, 1920, 1040),
-                work_bounds=(0, 0, 1920, 1040),
+                window_bounds=(0, 0, 1920, work_bottom),
+                work_bounds=(0, 0, 1920, work_bottom),
             )
         ),
         raising=False,
@@ -198,6 +254,21 @@ def test_windows_maximised_browser_is_not_treated_as_video_fullscreen(monkeypatc
     assert activity.active_window_is_fullscreen() is False
     assert activity.active_fullscreen_video() is False
     assert activity.active_window_display_mode() == activity.DISPLAY_MODE_MAXIMIZED
+
+
+@pytest.mark.parametrize("arranged, cloaked", [(True, False), (False, True)])
+def test_windows_ignores_snapped_and_cloaked_foreground_windows(monkeypatch, arranged, cloaked):
+    user32 = _fake_windows_user32(arranged=arranged)
+
+    def read_dwm(_hwnd, attribute, value, _size):
+        assert attribute == 14  # DWMWA_CLOAKED; the HWND can still be WS_VISIBLE.
+        ctypes.cast(value, ctypes.POINTER(activity.wintypes.DWORD)).contents.value = int(cloaked)
+        return 0
+
+    monkeypatch.setattr(activity.ctypes, "windll", SimpleNamespace(
+        user32=user32, dwmapi=SimpleNamespace(DwmGetWindowAttribute=read_dwm),
+    ), raising=False)
+    assert activity._windows_foreground_display_mode(user32, 101) == activity.DISPLAY_MODE_NORMAL
 
 
 def test_windows_large_nonmaximized_window_is_not_suppressed(monkeypatch) -> None:

@@ -5,6 +5,8 @@
 同步与桌面计时共享当天的已校验区间，计时条随桌宠移动时复用现有尺寸。
 停在原地或隐藏时关闭高频移动定时器，相同轮廓不重复设置原生遮罩。
 双平台置顶巡检同时维护六毛和今日累计框，全屏退出按当前显示意愿恢复。
+macOS 置顶常驻窗口随分屏 Space 显示；双平台屏幕变化后一起回到可用屏幕。
+六毛最小化时同步隐藏计时框，显式显示或退出全屏时恢复两个窗口的层级。
 
 闹钟处理卡独立于普通通知门禁；全屏后恢复未处理卡，不重新开始音频。
 
@@ -54,7 +56,7 @@
 - 今日时长读取账号级 sealed/live 区间并集，同时把本机暂停与另一台设备工作明确区分；
 - 另一台设备的 live projection RPC 暂时不可用时，使用服务器已确认的 me_presence 做只读兜底，避免等待下一个 sealed checkpoint 才显示当前工作；
 - 键鼠空闲或视频/游戏全屏自动暂停后，回到屏幕时显示可关闭的闹钟风格“继续工作”卡片；
-- Windows 与 macOS 均在普通最大化或真正的视频/游戏/PPT 全屏时暂时隐藏桌宠，退出后按原可见状态恢复；最大化只影响视觉，不自动暂停专注；
+- Windows 与 macOS 均在真正全屏时暂时隐藏桌宠，退出后恢复；普通最大化与平铺继续显示。
 - 根据前台应用粗粒度类别显示电脑、耳机、吉他、鼓、阅读或写字图层；
 - 支持头部摸动、脸部/身体/相机分区点击、连续戳击、悬停注视和拖拽后表情；
 - 通过与角色素材解耦的矢量图层增强开心、害羞、惊讶、生气、困倦、疑惑、自拍和拖拽反馈；
@@ -2215,7 +2217,11 @@ class PetWindow(QWidget):
     def _pet_monitor_bounds(self) -> tuple[int, int, int, int] | None:
         """Return the pet monitor in native-style half-open coordinates."""
 
-        screen = self.screen()
+        screen = None
+        if sys.platform == "darwin":
+            # During hotplug Qt may still report the window's old QScreen.
+            screen = QGuiApplication.screenAt(self.frameGeometry().center())
+        screen = screen or self.screen()
         if screen is None and self.windowHandle() is not None:
             screen = self.windowHandle().screen()
         if screen is None:
@@ -2250,6 +2256,7 @@ class PetWindow(QWidget):
         should_run = bool(
             getattr(self.settings, "always_on_top", False)
             and self.isVisible()
+            and not self.isMinimized()
             and not getattr(self, "_manually_hidden", False)
             and not getattr(self, "_fullscreen_hidden", False)
             and getattr(self, "_fullscreen_visibility_state", FULLSCREEN_VISIBILITY_NORMAL)
@@ -2281,27 +2288,19 @@ class PetWindow(QWidget):
     def _ensure_on_top(self, *, event: str = "PolicyCheck") -> None:
         """在生命周期节点校验 native 层级，但绝不激活或抢输入焦点。"""
 
-        if self._passive_surfaces_blocked():
+        if self._surface_block_reason("pet_status"):
             return
-        visible_surfaces = [
-            widget for widget in self._fullscreen_surfaces() if widget.isVisible()
-        ]
-        if not visible_surfaces:
-            return
-        if self.isVisible():
+        duration = self.work_duration_bubble
+        if self.isVisible() and not self.isMinimized():
             self._apply_native_window_policy_for_widget(self, event=event)
-        # Detached passive surfaces are separate native windows. Recheck them
-        # in the same lifecycle pass, but never poll or call activateWindow().
-        if event == "TopmostWatchdog":
-            # The daily clock is a persistent part of the pet, not a toast.
-            # Windows can reorder its independent HWND below another topmost
-            # window while the pet itself is repeatedly restored above it.
-            duration = getattr(self, "work_duration_bubble", None)
-            if duration is not None and duration.isVisible():
+            if duration.isVisible():
                 self._apply_native_window_policy_for_widget(duration, event=event)
+        # The clock and pet use the same policy even while notifications are
+        # muted. Only transient surfaces depend on the notification gate.
+        if event == "TopmostWatchdog" or self._passive_surfaces_blocked():
             return
         for accessory in self._fullscreen_surfaces():
-            if accessory is self or not accessory.isVisible():
+            if accessory in (self, duration) or not accessory.isVisible():
                 continue
             self._apply_native_window_policy_for_widget(accessory, event=event)
 
@@ -2320,6 +2319,7 @@ class PetWindow(QWidget):
             qt_stays_on_top = bool(
                 widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
             )
+            is_pet_status = widget in (self, getattr(self, "work_duration_bubble", None))
             result = apply_native_window_policy(
                 widget,
                 topmost=bool(self.settings.always_on_top),
@@ -2328,17 +2328,11 @@ class PetWindow(QWidget):
                 # changing its topmost level. The low-frequency watchdog and
                 # macOS app-switch repair force a non-activating reassertion;
                 # ordinary lifecycle checks remain verification passes.
-                force_topmost=(
-                    (widget is self and event in {
-                        "TopmostWatchdog",
-                        "ApplicationDeactivate",
-                        "ApplicationDeactivateSettled",
-                    })
-                    or (
-                        widget is getattr(self, "work_duration_bubble", None)
-                        and event in {"TopmostWatchdog", "ApplicationDeactivate", "ApplicationDeactivateSettled"}
-                    )
+                force_topmost=is_pet_status and (
+                    event in {"TopmostWatchdog", "ApplicationDeactivate", "ApplicationDeactivateSettled"}
+                    or event in {"FullscreenExit", "FullscreenExitSettled", "ScreenTopologyChange"}
                 ),
+                join_fullscreen_spaces=sys.platform == "darwin" and is_pet_status,
             )
             lifecycle_log(
                 "pet-window.native-policy",
@@ -2355,6 +2349,7 @@ class PetWindow(QWidget):
                 native_id=result.get("native_id"),
                 qt_stays_on_top=qt_stays_on_top,
                 native_level=result.get("native_level"),
+                native_collection_behavior=result.get("native_collection_behavior"),
                 hwnd_topmost=result.get("native_topmost"),
                 qt_translucent=result.get("qt_translucent"),
                 native_layered=result.get("native_layered"),
@@ -2443,6 +2438,7 @@ class PetWindow(QWidget):
         if widget is duration and (
             not bool(getattr(self.settings, "show_work_duration", True))
             or not self.isVisible()
+            or self.isMinimized()
         ):
             widget.hide()
             return False
@@ -2671,6 +2667,8 @@ class PetWindow(QWidget):
             lifecycle_log("pet_window.show.blocked_fullscreen", self)
             self._update_topmost_watchdog()
             return
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
         self._update_topmost_watchdog()
         lifecycle_log("pet_window.show.call", self, source="explicit")
@@ -2751,6 +2749,7 @@ class PetWindow(QWidget):
         suppressed = mode in {DISPLAY_MODE_FULLSCREEN, "game_fullscreen", "presentation_fullscreen"}
         if suppressed:
             if not self._fullscreen_hidden:
+                lifecycle_log("pet-window.fullscreen.enter", self, display_mode=str(mode))
                 self._fullscreen_restore_visible = {
                     widget: bool(widget.isVisible())
                     and widget is not getattr(self, "_local_burst_effect", None)
@@ -2788,16 +2787,19 @@ class PetWindow(QWidget):
         restore = dict(self._fullscreen_restore_visible)
         self._fullscreen_restore_visible = {}
         self._fullscreen_hidden = False
+        lifecycle_log("pet-window.fullscreen.exit", self, display_mode=str(mode))
         show_requested = getattr(self, "_fullscreen_show_requested", False)
         self._fullscreen_show_requested = False
         if not self._manually_hidden:
             # A show request may have arrived during fullscreen, after the
             # snapshot recorded an intentionally hidden pet. Current intent
             # takes precedence over that stale snapshot.
+            if show_requested and self.isMinimized():
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
             if (restore.get(self, False) or show_requested) and not self.isVisible():
                 self._show_nonactivating(self)
             for widget, was_visible in restore.items():
-                if widget is not self and was_visible:
+                if widget not in (self, self.work_duration_bubble) and was_visible:
                     self._show_nonactivating(widget)
             # Visibility can change while another app owns the display.  In
             # particular, the duration badge must be derived from the current
@@ -2828,10 +2830,10 @@ class PetWindow(QWidget):
             self._update_topmost_watchdog()
             return
         mode = self._foreground_display_mode()
-        if mode == DISPLAY_MODE_FULLSCREEN:
+        if mode in {DISPLAY_MODE_FULLSCREEN, "game_fullscreen", "presentation_fullscreen"}:
             # The foreground app reclaimed the display during the repair.
             self._fullscreen_visibility_state = FULLSCREEN_VISIBILITY_NORMAL
-            self._sync_fullscreen_visibility()
+            self._sync_fullscreen_visibility(mode=mode)
             return
         self._fullscreen_visibility_state = FULLSCREEN_VISIBILITY_NORMAL
         self._fullscreen_suppression_mode = "normal"
@@ -2993,7 +2995,7 @@ class PetWindow(QWidget):
 
     @_guard_qt_callback
     def _on_screen_changed(self, screen: QScreen | None) -> None:
-        """切换目标屏幕后重连 DPI 信号并延迟刷新素材。"""
+        """切换目标屏幕后重连 DPI 与可用区域信号并延迟刷新素材。"""
 
         if self._connected_screen is not None:
             try:
@@ -3002,9 +3004,16 @@ class PetWindow(QWidget):
                 )
             except (RuntimeError, TypeError):
                 pass
+            try:
+                self._connected_screen.availableGeometryChanged.disconnect(
+                    self._on_screen_topology_changed
+                )
+            except (RuntimeError, TypeError):
+                pass
         self._connected_screen = screen
         if screen is not None:
             screen.logicalDotsPerInchChanged.connect(self._on_dpi_changed)
+            screen.availableGeometryChanged.connect(self._on_screen_topology_changed)
         self._render_cache.clear()
         QTimer.singleShot(0, self._refresh_pixmap)
         QTimer.singleShot(0, self._reflow_screen_accessories)
@@ -3016,23 +3025,26 @@ class PetWindow(QWidget):
         )
 
     @_guard_qt_callback
-    def _on_screen_topology_changed(self, _screen: QScreen | None = None) -> None:
-        """外接屏增删后重新校验 native 层级；若窗口已落到屏幕外则拉回可见区。"""
+    def _on_screen_topology_changed(self, _change: QScreen | QRect | None = None) -> None:
+        """屏幕增删或可用区域变化后，重新定位并校验窗口层级。"""
 
-        if not self.isVisible():
+        # screenRemoved may run before Qt finishes reassigning windows.
+        QTimer.singleShot(0, self, self._reconcile_screen_topology)
+
+    @_guard_qt_callback
+    def _reconcile_screen_topology(self) -> None:
+        """将越界的六毛移回可用屏幕，保留计时框空间并复核全屏。"""
+
+        if self._manually_hidden or self._close_in_progress or self.isMinimized():
             return
-        center = self.frameGeometry().center()
-        if QApplication.screenAt(center) is None:
-            clamped = self._constrained_position(self.pos())
-            if clamped != self.pos():
-                self.move(clamped)
-                self._position_accessories()
-        self.ensure_pet_window_policy(event="ScreenTopologyChange")
+        if not (self.isVisible() or self._fullscreen_hidden):
+            return
+        target = self._constrained_position(self.pos(), area=self._screen_geometry())
+        if target != self.pos():
+            self.move(target)
+        self._reflow_screen_accessories()
         self._sync_fullscreen_visibility()
-        QTimer.singleShot(
-            0,
-            lambda: self._ensure_on_top(event="ScreenTopologyChange"),
-        )
+        self.ensure_pet_window_policy(event="ScreenTopologyChange")
 
     @_guard_qt_callback
     def _on_application_state_changed(self, state: Qt.ApplicationState) -> None:
@@ -3573,14 +3585,16 @@ class PetWindow(QWidget):
         screen = QApplication.screenAt(center) or QApplication.primaryScreen()
         return screen.availableGeometry() if screen else None
 
-    def _constrained_position(self, position: QPoint) -> QPoint:
+    def _constrained_position(self, position: QPoint, *, area: QRect | None = None) -> QPoint:
         """将目标位置限制在当前或主屏幕可用区域内。"""
 
-        screen = QApplication.screenAt(position) or QApplication.primaryScreen()
-        if screen is None:
-            return position
-        area = screen.availableGeometry()
-        x = min(max(position.x(), area.left()), area.right() - self.width() + 1)
+        if area is None:
+            screen = QApplication.screenAt(position) or QApplication.primaryScreen()
+            if screen is None:
+                return position
+            area = screen.availableGeometry()
+        right = area.right() - self.width() + 1
+        x = min(max(position.x(), area.left()), max(area.left(), right))
         bottom = area.bottom() - self.height() + 1
         if self._duration_space_reserved():
             bottom -= self.work_duration_bubble.height() + 5
@@ -12048,6 +12062,7 @@ class PetWindow(QWidget):
         should_show = bool(
             show_duration
             and self.isVisible()
+            and not self.isMinimized()
             and not getattr(self, "_manually_hidden", False)
             and not getattr(self, "_fullscreen_hidden", False)
         )

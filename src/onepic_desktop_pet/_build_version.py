@@ -1,2 +1,2 @@
-"""公开版本：修复 macOS 分屏（Split View）后六毛消失问题。"""
-BUILD_VERSION = "0.23.369"
+"""公开版本：修复 Windows 与 macOS 桌宠和今日工作时长的显示。"""
+BUILD_VERSION = "0.23.370"

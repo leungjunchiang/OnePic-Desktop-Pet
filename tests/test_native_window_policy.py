@@ -1,10 +1,12 @@
-"""原生策略只校验非激活层级；透明标志丢失可恢复，阴影策略只按句柄设置一次。"""
+"""验证原生窗口的非激活层级、macOS 分屏策略及 Windows 透明样式恢复。"""
 
 from __future__ import annotations
 
 import ctypes
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 from onepic_desktop_pet import native_window_policy
 
@@ -34,7 +36,11 @@ def test_windows_translucent_repair_preserves_alpha_and_disables_shadow_once(mon
     assert calls == [(123, 2, 1)]  # DWMWA_NCRENDERING_POLICY = DISABLED
 
 
-def test_macos_policy_uses_safe_pyobjc_window_bridge(monkeypatch) -> None:
+@pytest.mark.parametrize("join_spaces, expected_behavior", [
+    (False, 512),
+    (True, 1 | 256 | (1 << 18)),
+])
+def test_macos_policy_uses_safe_pyobjc_window_bridge(monkeypatch, join_spaces, expected_behavior) -> None:
     class FakeWindow:
         def __init__(self) -> None:
             self._level = 0
@@ -78,8 +84,10 @@ def test_macos_policy_uses_safe_pyobjc_window_bridge(monkeypatch) -> None:
     fake_appkit = SimpleNamespace(
         NSFloatingWindowLevel=3,
         NSNormalWindowLevel=0,
+        NSWindowCollectionBehaviorFullScreenNone=512,
         NSWindowCollectionBehaviorCanJoinAllSpaces=1,
         NSWindowCollectionBehaviorFullScreenAuxiliary=256,
+        NSWindowCollectionBehaviorCanJoinAllApplications=1 << 18,
         NSWindowStyleMaskNonactivatingPanel=128,
     )
     monkeypatch.setattr(native_window_policy.sys, "platform", "darwin")
@@ -94,21 +102,28 @@ def test_macos_policy_uses_safe_pyobjc_window_bridge(monkeypatch) -> None:
         SimpleNamespace(winId=lambda: 123),
         topmost=True,
         qt_stays_on_top=True,
+        join_fullscreen_spaces=join_spaces,
     )
 
     assert result["action"] == "restore_topmost"
     assert result["native_level"] == 3
     assert result["native_topmost"] is True
-    assert native._behavior == (1 | 256)
+    assert result["native_collection_behavior"] == expected_behavior
     assert native.hides_on_deactivate is False
     assert native.becomes_key_only is True
+    native_widget = SimpleNamespace(winId=lambda: 123)
+    native_window_policy.apply_macos_window_policy(
+        native_widget, topmost=False, qt_stays_on_top=False, join_fullscreen_spaces=join_spaces,
+    )
+    assert native._behavior == 512
+    assert native._level == 0
 
 
 def test_macos_watchdog_reasserts_floating_order_without_focus(monkeypatch) -> None:
     class FakeWindow:
         def __init__(self) -> None:
             self._level = 3
-            self._behavior = 1 | 256
+            self._behavior = 128
             self._style = 128
             self.order_front_regardless_calls = 0
 
@@ -153,8 +168,7 @@ def test_macos_watchdog_reasserts_floating_order_without_focus(monkeypatch) -> N
         SimpleNamespace(
             NSFloatingWindowLevel=3,
             NSNormalWindowLevel=0,
-            NSWindowCollectionBehaviorCanJoinAllSpaces=1,
-            NSWindowCollectionBehaviorFullScreenAuxiliary=256,
+            NSWindowCollectionBehaviorFullScreenNone=128,
             NSWindowStyleMaskNonactivatingPanel=128,
         ),
     )

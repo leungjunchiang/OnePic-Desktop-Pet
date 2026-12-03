@@ -2,6 +2,8 @@
 
 本模块只读取前台进程名称、原生窗口几何和显示器元数据并立即转成粗粒度类别，不记录窗口标题、不保存历史，也不联网。
 Windows 使用系统 API，macOS 在可用时使用 Cocoa；平台能力缺失时安全返回 ``other``。
+macOS 只用前台应用最靠前的普通可见窗口判断全屏，分屏时忽略背景和辅助图层。
+Windows 排除已贴靠、被 DWM 隐藏及带常规边框的最大化窗口所造成的全屏误判。
 """
 
 from __future__ import annotations
@@ -153,26 +155,31 @@ def _prepare_windows_geometry_api(user32):
         "GetWindowLongPtrW": ([wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t),
         "GetWindowLongW": ([wintypes.HWND, ctypes.c_int], wintypes.LONG),
     }
-    for name in ("IsWindow", "IsWindowVisible", "IsIconic", "IsZoomed"):
+    for name in ("IsWindow", "IsWindowVisible", "IsIconic", "IsZoomed", "IsWindowArranged"):
         signatures[name] = ([wintypes.HWND], wintypes.BOOL)
     for name, (arguments, result) in signatures.items():
         _bind_windows_api(user32, name, arguments, result)
+
+
+def _windows_read_dwm_attribute(hwnd, attribute: int, value) -> bool:
+    """读取本地 DWM 窗口数据；系统接口缺失时让调用者使用回退值。"""
+
+    try:
+        getter = _bind_windows_api(ctypes.windll.dwmapi, "DwmGetWindowAttribute",
+            [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD], wintypes.LONG)
+        return getter is not None and getter(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
 
 
 def _windows_visible_frame_bounds(user32, hwnd):
     """优先 DWM 可见边界，失败回退 GetWindowRect；不读取窗口内容。"""
     if not isinstance(getattr(user32, "GetWindowRect", None), ctypes._CFuncPtr):
         return None
-    try:
-        get_bounds = _bind_windows_api(ctypes.windll.dwmapi, "DwmGetWindowAttribute",
-            [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD], wintypes.LONG)
-        rect = _WindowsRect()
-        if get_bounds(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
-            bounds = (rect.left, rect.top, rect.right, rect.bottom)
-            if rect.right > rect.left and rect.bottom > rect.top:
-                return bounds
-    except (AttributeError, OSError, TypeError, ValueError):
-        pass
+    rect = _WindowsRect()
+    if _windows_read_dwm_attribute(hwnd, 9, rect):  # DWMWA_EXTENDED_FRAME_BOUNDS
+        if rect.right > rect.left and rect.bottom > rect.top:
+            return (rect.left, rect.top, rect.right, rect.bottom)
     return None
 
 
@@ -204,6 +211,7 @@ def _windows_foreground_is_normal_window(
     user32,
     hwnd,
     *,
+    is_zoomed: bool,
     allow_media_fullscreen: bool = False,
     allow_game_fullscreen: bool = False,
     allow_presentation_fullscreen: bool = False,
@@ -226,15 +234,14 @@ def _windows_foreground_is_normal_window(
         # Some borderless/full-screen game engines retain the normal window
         # style while resizing to the monitor. Geometry is still required by
         # the display-mode detector below.
-        if style & (0x00C00000 | 0x00040000) and not (
-            allow_media_fullscreen or allow_game_fullscreen or allow_presentation_fullscreen
-        ):
+        has_frame = bool(style & (0x00C00000 | 0x00040000))
+        # An auto-hidden taskbar can leave a maximized browser or editor
+        # with the monitor's full bounds while it still has a normal frame.
+        if has_frame and is_zoomed and not allow_game_fullscreen:
             return True
-
-        # Fullscreen browsers/players can retain frame styles, and borderless
-        # applications can retain IsZoomed. Neither bit vetoes a genuine
-        # monitor takeover; the monitor/work-area geometry decides below.
-        return False
+        return has_frame and not (
+            allow_media_fullscreen or allow_game_fullscreen or allow_presentation_fullscreen
+        )
 
     except (AttributeError, OSError, TypeError, ValueError):
         return False
@@ -400,10 +407,16 @@ def _windows_foreground_display_mode(
         is_iconic = getattr(user32, "IsIconic", None)
         if is_iconic is not None and bool(is_iconic(hwnd)):
             return DISPLAY_MODE_NORMAL
+        is_arranged = getattr(user32, "IsWindowArranged", None)
+        if is_arranged is not None and bool(is_arranged(hwnd)):
+            return DISPLAY_MODE_NORMAL
     except (AttributeError, OSError, TypeError, ValueError):
         return DISPLAY_MODE_NORMAL
 
     if _windows_foreground_is_desktop_shell(user32, hwnd):
+        return DISPLAY_MODE_NORMAL
+    cloaked = wintypes.DWORD()
+    if _windows_read_dwm_attribute(hwnd, 14, cloaked) and cloaked.value:  # DWMWA_CLOAKED
         return DISPLAY_MODE_NORMAL
 
     foreground_name = active_application_name()
@@ -451,6 +464,7 @@ def _windows_foreground_display_mode(
     normal_window = _windows_foreground_is_normal_window(
         user32,
         hwnd,
+        is_zoomed=is_zoomed,
         allow_media_fullscreen=allow_media_fullscreen,
         allow_game_fullscreen=allow_game_fullscreen,
         allow_presentation_fullscreen=allow_presentation_fullscreen,
@@ -487,17 +501,19 @@ def _macos_screen_rectangles(screens) -> list[tuple[tuple[int, int, int, int], t
     """Return AppKit frame/visibleFrame in Quartz's top-left coordinates."""
 
     frames = [_macos_rect_values(screen.frame()) for screen in screens]
-    desktop_bottom = max((bottom for _left, _top, _right, bottom in frames), default=0)
+    # Quartz's origin is the top of the primary display, even if a secondary
+    # display extends above it. NSScreen.screens() lists the primary first.
+    primary_top = frames[0][3] if frames else 0
     result = []
     for screen, frame in zip(screens, frames):
         left, top, right, bottom = frame
-        frame_q = (left, desktop_bottom - bottom, right, desktop_bottom - top)
+        frame_q = (left, primary_top - bottom, right, primary_top - top)
         visible = _macos_rect_values(screen.visibleFrame())
         visible_q = (
             visible[0],
-            desktop_bottom - visible[3],
+            primary_top - visible[3],
             visible[2],
-            desktop_bottom - visible[1],
+            primary_top - visible[1],
         )
         result.append((frame_q, visible_q))
     return result
@@ -514,6 +530,8 @@ def _macos_window_display_mode(
         if app is None or _is_macos_desktop_shell(str(app.localizedName() or "")):
             return DISPLAY_MODE_NORMAL
         pid = int(app.processIdentifier())
+        if pid == os.getpid():
+            return DISPLAY_MODE_NORMAL
         screens = list(NSScreen.screens() or [])
         screen_rectangles = _macos_screen_rectangles(screens)
         if not screen_rectangles:
@@ -550,22 +568,27 @@ def _macos_window_display_mode(
             Quartz.kCGWindowListOptionOnScreenOnly,
             Quartz.kCGNullWindowID,
         ) or []
+        # Quartz gives us front-to-back ordering. A fullscreen-sized layer
+        # behind the active tiled window is not evidence of a takeover.
         for native_window in info:
-            if int(native_window.get(Quartz.kCGWindowOwnerPID, -1)) != pid:
+            if (
+                int(native_window.get(Quartz.kCGWindowOwnerPID, -1)) != pid
+                or int(native_window.get(Quartz.kCGWindowLayer, -1)) != 0
+            ):
                 continue
-            layer_key = getattr(Quartz, "kCGWindowLayer", "kCGWindowLayer")
-            if int(native_window.get(layer_key, 0) or 0) != 0:
-                continue
-            alpha_key = getattr(Quartz, "kCGWindowAlpha", "kCGWindowAlpha")
-            alpha = native_window.get(alpha_key, 1.0)
+            alpha = native_window.get(Quartz.kCGWindowAlpha)
             if alpha is not None and float(alpha) <= 0.0:
                 continue
             bounds = native_window.get(Quartz.kCGWindowBounds) or {}
+            width = float(bounds.get("Width", 0))
+            height = float(bounds.get("Height", 0))
+            if width <= 0 or height <= 0:
+                continue
             window_bounds = (
                 round(float(bounds.get("X", 0))),
                 round(float(bounds.get("Y", 0))),
-                round(float(bounds.get("X", 0)) + float(bounds.get("Width", 0))),
-                round(float(bounds.get("Y", 0)) + float(bounds.get("Height", 0))),
+                round(float(bounds.get("X", 0)) + width),
+                round(float(bounds.get("Y", 0)) + height),
             )
             candidate_indices = requested_indices
             if screen_bounds is None:
@@ -585,6 +608,7 @@ def _macos_window_display_mode(
                     return DISPLAY_MODE_FULLSCREEN
                 if _rect_close(window_bounds, visible):
                     return DISPLAY_MODE_MAXIMIZED
+            return DISPLAY_MODE_NORMAL
         return DISPLAY_MODE_NORMAL
     except Exception:
         return DISPLAY_MODE_NORMAL

@@ -1,4 +1,4 @@
-"""验证原生窗口层级、静止时的定时器和计时条定位，以及历史区间缓存和计时口径。"""
+"""验证六毛与计时框的原生层级恢复、计时定位、移动定时器及历史区间缓存。"""
 import os
 import sys
 from datetime import datetime, timedelta
@@ -288,8 +288,8 @@ def test_rejected_history_is_not_reparsed_on_each_clock_tick(pet, monkeypatch):
     assert len(reads) == 2
 
 
-def test_native_windows_clock_recovers_from_topmost_occlusion(pet, monkeypatch):
-    """真实 HWND 层级：其他置顶窗覆盖计时框后，巡检恢复且不抢焦点。"""
+def test_native_windows_pet_and_clock_recover_from_topmost_occlusion(pet, monkeypatch):
+    """真实 HWND 层级：其他置顶窗盖住六毛与计时框后一起恢复。"""
     app, window = pet
     if sys.platform != "win32" or app.platformName() != "windows":
         pytest.skip("requires the native Windows Qt platform")
@@ -306,7 +306,7 @@ def test_native_windows_clock_recovers_from_topmost_occlusion(pet, monkeypatch):
     blocker = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                       | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
     blocker.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-    blocker.setGeometry(bubble.geometry())
+    blocker.setGeometry(window.geometry().united(bubble.geometry()))
     blocker.show()
     app.processEvents()
 
@@ -319,10 +319,10 @@ def test_native_windows_clock_recovers_from_topmost_occlusion(pet, monkeypatch):
         return False
 
     try:
-        assert precedes(blocker, bubble)
+        assert precedes(blocker, window) and precedes(blocker, bubble)
         foreground = u.GetForegroundWindow()
         window._ensure_on_top(event="TopmostWatchdog")
-        assert precedes(bubble, blocker)
+        assert precedes(window, blocker) and precedes(bubble, blocker)
         assert u.GetForegroundWindow() == foreground
     finally:
         blocker.close()

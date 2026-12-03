@@ -4,6 +4,7 @@ Qt flags 是唯一的窗口策略来源；本模块只在 Show、WinIdChange、�
 应用生命周期节点或低频 watchdog 中校验已经存在的 native handle。Windows 使用
 ``SetWindowPos`` 的 ``NOACTIVATE`` 方式，macOS 使用 PyObjC 包装 Qt
 创建的 NSWindow，并用正确的无参数 ``orderFrontRegardless`` 选择器恢复浮动层级；
+六毛和今日计时框置顶时一起加入 macOS Split View 所在的 Space。
 不通过裸 Objective-C ABI 调用、不接管 Cocoa delegate，也不抢占焦点。
 """
 
@@ -170,8 +171,9 @@ def apply_macos_window_policy(
     topmost: bool,
     qt_stays_on_top: bool,
     force_topmost: bool = False,
+    join_fullscreen_spaces: bool = False,
 ) -> dict[str, Any]:
-    """用 PyObjC 设置浮动层级，并支持跨桌面 Space 与 macOS 分屏视图显示。"""
+    """用 PyObjC 设置非激活层级，并允许置顶常驻窗口进入分屏 Space。"""
 
     try:
         # macOS CI 使用 Qt offscreen/minimal 后端；此时 winId() 不是可供
@@ -189,11 +191,6 @@ def apply_macos_window_policy(
         import ctypes
         import objc
         import AppKit
-        from AppKit import (
-            NSFloatingWindowLevel,
-            NSNormalWindowLevel,
-            NSWindowStyleMaskNonactivatingPanel,
-        )
 
         native_id = int(widget.winId())  # type: ignore[attr-defined]
         result = _base_result(native_id, qt_stays_on_top)
@@ -210,31 +207,28 @@ def apply_macos_window_policy(
             result.update({"available": False, "action": "window_unavailable"})
             return result
 
-        desired_level = int(NSFloatingWindowLevel if topmost else NSNormalWindowLevel)
+        desired_level = int(AppKit.NSFloatingWindowLevel if topmost else AppKit.NSNormalWindowLevel)
         current_level = int(window.level())
-        # Join all Spaces and allow auxiliary display in Split View spaces;
-        # true fullscreen media/presentations/games are hidden by PetWindow.
-        can_join_all_spaces = int(
-            getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
-        )
-        fullscreen_auxiliary = int(
-            getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
-        )
-        desired_behavior = can_join_all_spaces | fullscreen_auxiliary
-        current_behavior = int(window.collectionBehavior())
+        desired_behavior = AppKit.NSWindowCollectionBehaviorFullScreenNone
+        if topmost and join_fullscreen_spaces:
+            desired_behavior = (
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                | getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllApplications", 0)
+            )
         style_mask = int(window.styleMask())
-        nonactivating_mask = int(NSWindowStyleMaskNonactivatingPanel)
+        nonactivating_mask = int(AppKit.NSWindowStyleMaskNonactivatingPanel)
         desired_style_mask = style_mask | nonactivating_mask
 
         changed_level = current_level != desired_level
-        changed_behavior = current_behavior != desired_behavior
         changed_style = style_mask != desired_style_mask
         if changed_level:
             window.setLevel_(desired_level)
-        if changed_behavior:
-            window.setCollectionBehavior_(desired_behavior)
         if changed_style:
             window.setStyleMask_(desired_style_mask)
+        changed_behavior = int(window.collectionBehavior()) != desired_behavior
+        if changed_behavior:
+            window.setCollectionBehavior_(desired_behavior)
         # A different app can reorder a floating NSWindow without changing its
         # numeric level.  Reassert ordering only from the low-frequency
         # watchdog or app-deactivation repair. orderFrontRegardless() orders
@@ -263,6 +257,7 @@ def apply_macos_window_policy(
             becomes_key_only(True)
 
         result["native_level"] = int(window.level())
+        result["native_collection_behavior"] = int(window.collectionBehavior())
         result["native_topmost"] = bool(
             topmost and result["native_level"] == desired_level
         )
@@ -289,6 +284,7 @@ def apply_native_window_policy(
     topmost: bool,
     qt_stays_on_top: bool,
     force_topmost: bool = False,
+    join_fullscreen_spaces: bool = False,
 ) -> dict[str, Any]:
     """按当前平台调用唯一 native 层级入口。"""
 
@@ -305,6 +301,7 @@ def apply_native_window_policy(
             topmost=topmost,
             qt_stays_on_top=qt_stays_on_top,
             force_topmost=force_topmost,
+            join_fullscreen_spaces=join_fullscreen_spaces,
         )
     return {
         "native_id": 0,

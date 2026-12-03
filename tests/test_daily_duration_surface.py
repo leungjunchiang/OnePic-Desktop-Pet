@@ -1,9 +1,9 @@
-"""今日累计胶囊常驻、全屏显示意愿恢复及双平台置顶巡检。"""
+"""今日累计胶囊、分屏与显示器移除、最小化恢复及双平台置顶。"""
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRect, Qt
 
 from test_window import _create_window
 
@@ -141,6 +141,48 @@ def test_watchdog_recovers_hidden_clock(pet):
     window.work_duration_bubble.hide()
     window._topmost_watchdog_tick()
     assert window.isVisible() and window.work_duration_bubble.isVisible()
+
+
+def test_macos_pet_and_clock_join_split_view_during_quiet_mode(pet, monkeypatch):
+    _, window = pet
+    monkeypatch.setattr("onepic_desktop_pet.window.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("onepic_desktop_pet.window.detect_quiet_mode",
+                        lambda: SimpleNamespace(blocked=True, reason="会议中"))
+    window.speech_bubble.show()
+    calls = []
+    monkeypatch.setattr("onepic_desktop_pet.window.apply_native_window_policy",
+                        lambda widget, **kw: calls.append((widget, kw)) or {})
+
+    window._ensure_on_top(event="ApplicationDeactivateSettled")
+
+    assert [widget for widget, _ in calls] == [window, window.work_duration_bubble]
+    assert all(options["join_fullscreen_spaces"] and options["force_topmost"] for _, options in calls)
+
+
+def test_screen_removal_repositions_pet_and_clock(pet, monkeypatch):
+    app, window = pet
+    display = QRect(0, 0, 800, 540)
+    window.move(-2800, 200)
+    monkeypatch.setattr(window, "_screen_geometry", lambda: display)
+    window._on_screen_topology_changed()
+    app.processEvents()
+    assert display.contains(window.frameGeometry())
+    assert display.contains(window.work_duration_bubble.frameGeometry())
+    assert window.isVisible() and window.work_duration_bubble.isVisible()
+
+
+def test_minimized_pet_keeps_clock_hidden_until_show_request(pet):
+    app, window = pet
+    window.showMinimized()
+    app.processEvents()
+    window._update_work_duration_bubble(display_seconds=30)
+    assert window.isMinimized() and not window.work_duration_bubble.isVisible()
+    assert not window.topmost_timer.isActive()
+
+    window.show_pet()
+    app.processEvents()
+    assert window.isVisible() and not window.isMinimized()
+    assert window.work_duration_bubble.isVisible() and window.topmost_timer.isActive()
 
 
 def test_coaching_badge_falls_back_to_pet_and_rejoins_visible_daily_pill(pet, monkeypatch):
