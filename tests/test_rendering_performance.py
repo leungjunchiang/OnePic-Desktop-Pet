@@ -1,4 +1,4 @@
-"""验证六毛与计时框的原生层级恢复、计时定位、移动定时器及历史区间缓存。"""
+"""验证六毛与计时框的层级恢复、移动定时器和未来区间的按日缓存。"""
 import os
 import sys
 from datetime import datetime, timedelta
@@ -265,11 +265,9 @@ def test_dashboard_and_clock_share_prepared_history_for_duplicate_pages(pet, mon
     assert len(reads) == 2
 
 
-def test_rejected_history_is_not_reparsed_on_each_clock_tick(pet, monkeypatch):
+def test_future_history_enters_display_without_reparsing_history(pet, monkeypatch):
     _, window = pet
     moment = datetime(2026, 10, 8, 12, tzinfo=BEIJING_TIMEZONE)
-    monotonic = [100.0]
-    monkeypatch.setattr("onepic_desktop_pet.window.time.monotonic", lambda: monotonic[0])
     reads = []
     future_start = moment + timedelta(seconds=FUTURE_FOCUS_GRACE_SECONDS + 60)
     fact = FocusSegment(
@@ -279,13 +277,15 @@ def test_rejected_history_is_not_reparsed_on_each_clock_tick(pet, monkeypatch):
         window.focus_analytics, "_trusted_sealed_focus_segments",
         lambda: reads.append(True) or [fact],
     )
-    for _ in range(8):
-        with pytest.raises(CrossDeviceDisplayDataError, match="future_start"):
-            window._prepare_focus_display_history("account", moment, None)
+    for offset in range(8):
+        tick = moment + timedelta(seconds=offset)
+        prepared = window._prepare_focus_display_history("account", tick, None)
+        assert prepared == [fact]
+        assert get_cross_device_today_display_seconds("account", tick, prepared) == 0
+    tick = future_start + timedelta(seconds=1)
+    prepared = window._prepare_focus_display_history("account", tick, None)
+    assert get_cross_device_today_display_seconds("account", tick, prepared) == 1
     assert len(reads) == 1
-    monotonic[0] += 60
-    assert window._prepare_focus_display_history("account", future_start, None) == [fact]
-    assert len(reads) == 2
 
 
 def test_native_windows_pet_and_clock_recover_from_topmost_occlusion(pet, monkeypatch):

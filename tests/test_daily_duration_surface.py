@@ -1,10 +1,11 @@
-"""今日累计胶囊、分屏与显示器移除、最小化恢复及双平台置顶。"""
-from datetime import timedelta
+"""今日累计胶囊、跨设备时钟偏差、分屏、最小化恢复及双平台置顶。"""
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QRect, Qt
 
+from onepic_desktop_pet.time_service import BEIJING_TIMEZONE
 from test_window import _create_window
 
 
@@ -68,6 +69,50 @@ def test_delayed_clock_refresh_preserves_elapsed_seconds(pet, monkeypatch):
         window._work_timer_tick_impl()
         assert window.work_duration_bubble.text() == f"今日已工作 1:35:{second:02d}"
         assert window.work_timer.today_seconds() == int(clock[0])
+
+
+def test_signed_in_clock_keeps_ticking_with_a_future_synced_segment(pet, monkeypatch):
+    _, window = pet
+    start = datetime(2026, 12, 7, 20, 24, tzinfo=BEIJING_TIMEZONE)
+    clock = [0.0]
+    now = lambda: start + timedelta(seconds=clock[0])
+    monkeypatch.setattr(window.work_timer, "_now", now)
+    monkeypatch.setattr(window.work_timer, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(window.focus_analytics, "_now", now)
+    monkeypatch.setattr(window, "_current_social_user_id", lambda: "account")
+    monkeypatch.setattr(window, "_queue_buddy_work_transition", lambda *_args: None)
+    window._active_focus_account_id = "account"
+    window.focus_analytics.set_device_id("local")
+
+    baseline = 8 * 3600 + 17 * 60 + 55
+    history = {
+        "user_id": "account", "device_id": "remote", "session_id": "earlier",
+        "segment_id": "earlier", "start_at": (start - timedelta(seconds=baseline)).isoformat(),
+        "end_at": start.isoformat(),
+    }
+    ahead = {
+        "user_id": "account", "device_id": "remote", "session_id": "ahead",
+        "segment_id": "ahead", "start_at": (start + timedelta(hours=2)).isoformat(),
+        "end_at": (start + timedelta(hours=2, minutes=10)).isoformat(),
+    }
+    assert window._refresh_cross_device_today_display({"_focus_segments": [history]})
+    window.work_timer.start()
+    assert window.focus_analytics.merge_remote_segments([ahead])
+    window._invalidate_focus_projection()
+    synced = window._refresh_cross_device_today_display({"_focus_segments": [ahead]})
+
+    for second, display in ((1, "8:17:56"), (2, "8:17:57"), (5, "8:18:00")):
+        clock[0] = second
+        window._work_timer_tick_impl()
+        assert window.work_duration_bubble.text() == f"今日已工作 {display}"
+        assert window.work_timer.today_seconds() == second
+    assert synced
+
+    window.pause_work_timer()
+    clock[0] += 20
+    window._work_timer_tick_impl()
+    assert "8:18:00" in window.work_duration_bubble.text()
+    assert "已暂停" in window.work_duration_bubble.text()
 
 
 def test_reenable_after_paused_hidden_pill_clears_old_paused_style(pet):

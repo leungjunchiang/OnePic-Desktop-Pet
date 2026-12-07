@@ -1,4 +1,4 @@
-"""完整历史先验证再准备当天只读区间，过滤过期实时状态，不修改原始事实。
+"""验证当天只读区间，延后显示尚未开始的记录，过滤过期实时状态。
 
 Read-only cross-device focus display projection.
 
@@ -11,7 +11,8 @@ surfaces without changing reports, weekly statistics or leaderboard values.
 Closed intervals whose end accidentally runs ahead of the local clock are
 clipped to the current display moment in a new in-memory value only; the
 durable FocusSession fact remains unchanged and the strict shared aggregator
-continues to report the data-quality error.
+continues to report the data-quality error. An interval starting ahead of the
+clock contributes only after its start, while other intervals keep advancing.
 """
 
 from __future__ import annotations
@@ -65,13 +66,11 @@ def _display_safe_segment(segment: FocusSegment, moment: datetime) -> FocusSegme
 
     A closed record can occasionally arrive with an end time ahead of the
     local clock when a timer checkpoint and a pause/idle transition race.
-    The durable fact must remain untouched, but a display projection must not
-    discard the whole account-wide union because of that one boundary.  Treat
-    only this specific case as an open interval and cap it at ``moment``.
-    Other validation failures, especially a future start, remain fatal.
+    Cap the end at ``moment`` only after the interval has started, so a
+    future interval keeps its original bounds.
     """
 
-    if segment.validation_error(moment) == "future_end":
+    if segment.start_at <= moment and segment.validation_error(moment) == "future_end":
         return replace(segment, end_at=moment)
     return segment
 
@@ -118,13 +117,14 @@ def prepare_today_display_rows(
     """Validate ALL history before retaining only today's overlapping rows.
 
     Keep future end timestamps intact: the existing per-tick projection clips
-    them at each new moment instead of permanently freezing them at preparation.
-    Foreign or invalid old rows must not be hidden by date filtering.
+    them at each new moment. Retain structurally valid future starts for the
+    same day so they can enter the union later without refreshing history.
+    Date filtering still follows validation of account ownership and shape.
     """
     moment = as_beijing(now)
     rows = _normalise_rows(user_id, session_rows, now=moment, clip_future_ends=False)
     for segment in rows:
-        error = segment.validation_error(moment)
+        error = segment.validation_error(max(moment, segment.start_at))
         if error and error != "future_end":
             raise CrossDeviceDisplayDataError(f"focus display interval validation failed: {error}")
     start = datetime.combine(moment.date(), time.min, tzinfo=BEIJING_TIMEZONE)
@@ -235,9 +235,9 @@ def get_cross_device_today_display_seconds(
         active_rows = _normalise_rows(user_id, [active_session], now=moment)
         rows.extend(active_rows)
 
-    aggregate = aggregate_focus_time(rows, day_start, moment, now=moment)
-    # Keep rejecting malformed, foreign, future-start, and otherwise invalid
-    # intervals.  Closed future-end rows were clipped to ``moment`` by the
+    started_rows = (segment for segment in rows if segment.start_at <= moment)
+    aggregate = aggregate_focus_time(started_rows, day_start, moment, now=moment)
+    # Closed future-end rows were clipped to ``moment`` by the
     # display-only normalizer above.  Only the derived bucket sums are
     # tolerated here: the display must use the union total, rather than
     # falling back to a stale cached value when subsecond truncation makes a

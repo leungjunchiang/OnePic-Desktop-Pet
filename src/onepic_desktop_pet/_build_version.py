@@ -1,2 +1,2 @@
-"""公开版本：区分 macOS 视频全屏和分屏下的桌宠显示。"""
-BUILD_VERSION = "0.23.371"
+"""公开版本：修复 Windows 和 macOS 桌面工作计时停顿。"""
+BUILD_VERSION = "0.23.372"
